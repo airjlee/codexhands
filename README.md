@@ -10,17 +10,21 @@ npm run dev
 ```
 
 The Electron app starts the local backend automatically. The backend is now a thin
-Socket.IO bridge to Codex CLI:
+bridge between OpenAI Realtime and Codex CLI:
 
-- UI sends `user_message`
-- backend runs `codex exec`
-- backend streams Codex output back as `assistant_text`
-- existing Deepgram STT and Cartesia audio adapters are still wired in so the UI
-  and visualizer contract stays the same
+- UI opens a WebRTC Realtime session through `POST /session`
+- Realtime handles speech-to-text and text-to-speech
+- Realtime calls the local `run_task` tool when Codex should do work
+- backend runs `codex exec` and returns the result to Realtime
 
 Useful backend env vars live in `server/.env`:
 
 ```bash
+OPENAI_API_KEY=
+REALTIME_MODEL=gpt-realtime
+REALTIME_TRANSCRIPTION_MODEL=gpt-4o-transcribe
+REALTIME_VOICE=marin
+
 CODEX_BIN=codex
 CODEX_WORKDIR=/Users/airjlee/codexhands
 CODEX_MODEL=gpt-5.5

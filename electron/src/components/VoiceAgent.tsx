@@ -1,7 +1,5 @@
 import { useState, useCallback, useEffect, useRef, type FormEvent } from "react";
-import { useSocket } from "@/hooks/useSocket";
-import { useDeepgramSTT } from "@/hooks/useDeepgramSTT";
-import { useAudioPlayer } from "@/hooks/useAudioPlayer";
+import { useRealtimeAgent } from "@/hooks/useRealtimeAgent";
 import type { AgentState, TranscriptEntry } from "@/lib/types";
 
 export function VoiceAgent() {
@@ -15,114 +13,70 @@ export function VoiceAgent() {
   const streamingTextRef = useRef("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const messageCountRef = useRef(0);
-  const suppressNextResponseRef = useRef(false);
-
-  const {
-    isConnected,
-    sendMessage,
-    stopAudio,
-    resetContext,
-    serverState,
-    onAssistantText,
-    onAudioChunk,
-    onAudioDone,
-    onError,
-    onConsoleLog,
-    socketRef,
-  } = useSocket();
-
-  const { playChunk, stopPlayback, initAudio, isPlaying } = useAudioPlayer();
-
-  // Stable refs for functions used in barge-in callback
-  const stopAudioRef = useRef(stopAudio);
-  const stopPlaybackRef = useRef(stopPlayback);
-  const sendMessageRef = useRef(sendMessage);
-  const isPlayingRef = useRef(isPlaying);
-  useEffect(() => {
-    stopAudioRef.current = stopAudio;
-    stopPlaybackRef.current = stopPlayback;
-    sendMessageRef.current = sendMessage;
-    isPlayingRef.current = isPlaying;
-  }, [stopAudio, stopPlayback, sendMessage, isPlaying]);
-
-  // Instant barge-in: any speech detected → kill audio immediately
-  const handleBargeIn = useCallback(() => {
-    // Only act if audio is actually playing
-    if (!isPlayingRef.current()) return;
-
-    // Stop local audio playback instantly
-    stopPlaybackRef.current();
-
-    // Tell server to abort pipeline (stops LLM + TTS)
-    stopAudioRef.current();
-
-    // Finalize any in-progress streaming assistant text
-    const pendingText = streamingTextRef.current;
-    if (pendingText) {
+  const realtime = useRealtimeAgent({
+    onUserText: (text) => {
+      messageCountRef.current++;
+      setHasInteracted(true);
       setEntries((prev) => [...prev, {
         id: crypto.randomUUID(),
-        role: "assistant",
-        text: pendingText,
+        role: "user",
+        text,
         timestamp: Date.now(),
       }]);
-      setStreamingText("");
+    },
+    onAssistantDelta: (text) => {
+      streamingTextRef.current += text;
+      setStreamingText(streamingTextRef.current);
+    },
+    onAssistantDone: () => {
+      const finalText = streamingTextRef.current.trim();
+      if (finalText) {
+        setEntries((prev) => [...prev, {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          text: finalText,
+          timestamp: Date.now(),
+        }]);
+      }
       streamingTextRef.current = "";
-    }
-  }, []);
-
-  // On final transcript — send the complete user message
-  const handleFinalTranscript = useCallback((text: string) => {
-    if (!text.trim()) return;
-    messageCountRef.current++;
-    console.log("[VoiceAgent] Final transcript (#" + messageCountRef.current + "):", text.trim());
-
-    // First message is just the greeting trigger — send to server but hide from UI
-    if (messageCountRef.current === 1) {
-      suppressNextResponseRef.current = true;
-      sendMessageRef.current(text.trim());
-      return;
-    }
-
-    setHasInteracted(true);
-
-    const entry: TranscriptEntry = {
-      id: crypto.randomUUID(),
-      role: "user",
-      text: text.trim(),
-      timestamp: Date.now(),
-    };
-    setEntries((prev) => [...prev, entry]);
-
-    sendMessageRef.current(text.trim());
-  }, []);
+      setStreamingText("");
+    },
+    onConsoleLog: (message) => {
+      setEntries((prev) => [...prev, {
+        id: crypto.randomUUID(),
+        role: "console",
+        text: message,
+        timestamp: Date.now(),
+      }]);
+    },
+    onError: (message) => {
+      setError(message);
+      setTimeout(() => setError(null), 5000);
+    },
+  });
 
   const sendTypedMessage = useCallback((text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || !isConnected) return;
+    if (!trimmed) return;
 
     if (trimmed === "/reset") {
-      resetContext();
       setEntries([]);
       setStreamingText("");
       streamingTextRef.current = "";
       setHasInteracted(false);
       messageCountRef.current = 0;
+      void fetch(`${import.meta.env.VITE_SERVER_URL || "http://localhost:3001"}/api/reset-context`, {
+        method: "POST",
+      }).catch(() => {});
       return;
     }
 
-    messageCountRef.current++;
-    setHasInteracted(true);
-
-    const entry: TranscriptEntry = {
-      id: crypto.randomUUID(),
-      role: "user",
-      text: trimmed,
-      timestamp: Date.now(),
-    };
-    setEntries((prev) => [...prev, entry]);
-
-    sendMessageRef.current(trimmed);
-  }, [isConnected, resetContext]);
+    if (realtime.isConnected) {
+      realtime.sendTextPrompt(trimmed);
+    } else {
+      void realtime.connect({ useMicrophone: false, textPrompt: trimmed });
+    }
+  }, [realtime]);
 
   const handleTypedSubmit = useCallback((event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -131,94 +85,18 @@ export function VoiceAgent() {
     sendTypedMessage(message);
   }, [typedMessage, sendTypedMessage]);
 
-  const {
-    isListening,
-    interimTranscript,
-    startListening,
-    stopListening,
-    isSupported,
-    isMuted,
-    toggleMute,
-  } = useDeepgramSTT(handleFinalTranscript, handleBargeIn, socketRef);
-
-  // Wire up socket event handlers
-  useEffect(() => {
-    onAssistantText((text, done) => {
-      console.log("[VoiceAgent] assistant_text:", { text: text.slice(0, 80), done });
-      // Suppress only the hidden voice greeting exchange, not typed test messages.
-      if (suppressNextResponseRef.current) {
-        if (done) {
-          suppressNextResponseRef.current = false;
-          streamingTextRef.current = "";
-          setStreamingText("");
-        }
-        return;
-      }
-      if (done) {
-        const finalText = streamingTextRef.current;
-        if (finalText) {
-          const entry: TranscriptEntry = {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            text: finalText,
-            timestamp: Date.now(),
-          };
-          setEntries((prev) => [...prev, entry]);
-          setStreamingText("");
-          streamingTextRef.current = "";
-        }
-      } else {
-        streamingTextRef.current += text;
-        setStreamingText(streamingTextRef.current);
-      }
-    });
-
-    onAudioChunk((data) => {
-      console.log("[VoiceAgent] audio_chunk received, length:", data.length);
-      playChunk(data);
-    });
-
-    onAudioDone(() => {
-      console.log("[VoiceAgent] audio_done");
-    });
-
-    onError((message) => {
-      console.error("[VoiceAgent] error:", message);
-      setError(message);
-      setTimeout(() => setError(null), 5000);
-    });
-
-    onConsoleLog((message) => {
-      console.log("[VoiceAgent] console_log:", message);
-      if (suppressNextResponseRef.current) return;
-      setEntries((prev) => [...prev, {
-        id: crypto.randomUUID(),
-        role: "console",
-        text: message,
-        timestamp: Date.now(),
-      }]);
-    });
-  }, [onAssistantText, onAudioChunk, onAudioDone, onError, onConsoleLog, playChunk]);
-
   // Derive combined state
   useEffect(() => {
     let next: AgentState;
-    if (serverState === "thinking" || serverState === "speaking") {
-      next = serverState;
-    } else if (isListening) {
+    if (realtime.state === "thinking" || realtime.state === "speaking") {
+      next = realtime.state;
+    } else if (realtime.state === "listening" || realtime.state === "connected") {
       next = "listening";
     } else {
       next = "idle";
     }
     setAgentState(next);
-  }, [isListening, serverState]);
-
-  // Mark as interacted as soon as user starts speaking (skip first greeting message)
-  useEffect(() => {
-    if (interimTranscript && !hasInteracted && messageCountRef.current >= 1) {
-      setHasInteracted(true);
-    }
-  }, [interimTranscript, hasInteracted]);
+  }, [realtime.state]);
 
   // Auto-scroll chat log to bottom
   useEffect(() => {
@@ -227,24 +105,13 @@ export function VoiceAgent() {
     }
   }, [entries, streamingText]);
 
-  // Initialize audio context when connected (STT starts closed — user clicks mic to begin)
-  const prevConnectedRef = useRef(false);
-  useEffect(() => {
-    if (isConnected && !prevConnectedRef.current) {
-      console.log("[VoiceAgent] Connected — initializing audio (STT off until mic click)");
-      initAudio();
-    }
-    prevConnectedRef.current = isConnected;
-  }, [isConnected, initAudio]);
-
   const handleMicClick = useCallback(() => {
-    initAudio();
-    if (isListening) {
-      stopListening();
+    if (realtime.isConnected) {
+      realtime.disconnect();
     } else {
-      startListening();
+      void realtime.connect({ useMicrophone: true });
     }
-  }, [isListening, startListening, stopListening, initAudio]);
+  }, [realtime]);
 
   return (
     <div style={{ 
@@ -288,8 +155,8 @@ export function VoiceAgent() {
           width: '10px',
           height: '10px',
           borderRadius: '50%',
-          background: isListening ? '#10b981' : (isConnected ? '#6b7280' : '#ef4444'),
-          boxShadow: isListening ? '0 0 12px rgba(16, 185, 129, 0.8)' : 'none',
+          background: agentState === 'listening' ? '#10b981' : (realtime.isConnected ? '#6b7280' : '#ef4444'),
+          boxShadow: agentState === 'listening' ? '0 0 12px rgba(16, 185, 129, 0.8)' : 'none',
         }} />
       </div>
 
@@ -319,8 +186,8 @@ export function VoiceAgent() {
           bottom: '72px',
           display: 'flex',
           flexDirection: 'column',
-          justifyContent: ((interimTranscript && hasInteracted) || (entries.length === 0 && !streamingText && !hasInteracted)) ? 'center' : 'flex-end',
-          alignItems: ((interimTranscript && hasInteracted) || (entries.length === 0 && !streamingText && !hasInteracted)) ? 'center' : 'stretch',
+          justifyContent: (entries.length === 0 && !streamingText && !hasInteracted) ? 'center' : 'flex-end',
+          alignItems: (entries.length === 0 && !streamingText && !hasInteracted) ? 'center' : 'stretch',
           padding: '8px 24px 8px 24px',
           overflowY: 'auto',
           overflowX: 'hidden',
@@ -329,23 +196,7 @@ export function VoiceAgent() {
         className="custom-scrollbar"
       >
 
-        {/* Live speech — centered takeover (hidden for first greeting exchange) */}
-        {interimTranscript && hasInteracted ? (
-          <div style={{ 
-            textAlign: 'center',
-            color: 'white',
-            fontSize: '20px',
-            fontWeight: '300',
-            opacity: 0.85,
-            textShadow: '0 1px 6px rgba(0,0,0,0.35)',
-            maxWidth: '580px',
-            lineHeight: '1.4',
-            alignSelf: 'center',
-            fontFamily: '"SF Pro Rounded", "SF Pro Display", -apple-system, BlinkMacSystemFont, system-ui, sans-serif',
-          }}>
-            {interimTranscript}
-          </div>
-        ) : entries.length === 0 && !streamingText && !hasInteracted ? (
+        {entries.length === 0 && !streamingText && !hasInteracted ? (
           /* Greeting when no conversation yet */
           <div style={{ 
             textAlign: 'center',
@@ -457,19 +308,19 @@ export function VoiceAgent() {
         <form
           onSubmit={handleTypedSubmit}
           style={{
-            width: isListening ? '0px' : '420px',
-            opacity: isListening ? 0 : 1,
+            width: '420px',
+            opacity: 1,
             overflow: 'hidden',
             transition: 'width 0.2s ease, opacity 0.2s ease',
-            pointerEvents: isListening ? 'none' : 'auto',
+            pointerEvents: 'auto',
           }}
         >
           <input
             className="no-drag"
             value={typedMessage}
             onChange={(event) => setTypedMessage(event.target.value)}
-            disabled={!isConnected}
-            placeholder={isConnected ? "Type to test Codex..." : "Connecting..."}
+            disabled={realtime.state === "connecting"}
+            placeholder={realtime.isConnected ? "Type through Realtime..." : "Type to start Realtime..."}
             style={{
               width: '100%',
               height: '42px',
@@ -490,26 +341,26 @@ export function VoiceAgent() {
         </form>
 
         {/* Mute button - only visible when listening */}
-        {isListening && (
+        {realtime.isConnected && (
           <div
-            onClick={toggleMute}
+            onClick={realtime.toggleMute}
             style={{
               width: '38px',
               height: '38px',
               borderRadius: '50%',
-              background: isMuted ? 'rgba(234, 179, 8, 0.35)' : 'rgba(255, 255, 255, 0.12)',
+              background: realtime.isMuted ? 'rgba(234, 179, 8, 0.35)' : 'rgba(255, 255, 255, 0.12)',
               backdropFilter: 'blur(12px)',
-              border: isMuted ? '2px solid rgba(234, 179, 8, 0.6)' : '2px solid rgba(255, 255, 255, 0.25)',
+              border: realtime.isMuted ? '2px solid rgba(234, 179, 8, 0.6)' : '2px solid rgba(255, 255, 255, 0.25)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               cursor: 'pointer',
               transition: 'all 0.3s ease',
-              boxShadow: isMuted ? '0 0 16px rgba(234, 179, 8, 0.4)' : '0 2px 8px rgba(0,0,0,0.2)',
+              boxShadow: realtime.isMuted ? '0 0 16px rgba(234, 179, 8, 0.4)' : '0 2px 8px rgba(0,0,0,0.2)',
             }}
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              {isMuted ? (
+              {realtime.isMuted ? (
                 <>
                   <line x1="1" y1="1" x2="23" y2="23" />
                   <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
@@ -533,25 +384,25 @@ export function VoiceAgent() {
         <div
           onClick={handleMicClick}
           style={{
-            cursor: isConnected ? 'pointer' : 'not-allowed',
-            opacity: isConnected ? 1 : 0.5,
+            cursor: 'pointer',
+            opacity: realtime.state === 'connecting' ? 0.5 : 1,
           }}
         >
           <div style={{
             width: '50px',
             height: '50px',
             borderRadius: '50%',
-            background: isListening ? 'rgba(239, 68, 68, 0.4)' : 'rgba(255, 255, 255, 0.2)',
+            background: realtime.isConnected ? 'rgba(239, 68, 68, 0.4)' : 'rgba(255, 255, 255, 0.2)',
             backdropFilter: 'blur(12px)',
             border: '2px solid rgba(255, 255, 255, 0.4)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             transition: 'all 0.3s ease',
-            boxShadow: isListening ? '0 0 24px rgba(239, 68, 68, 0.6)' : '0 4px 12px rgba(0,0,0,0.3)'
+            boxShadow: realtime.isConnected ? '0 0 24px rgba(239, 68, 68, 0.6)' : '0 4px 12px rgba(0,0,0,0.3)'
           }}>
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              {isListening ? (
+              {realtime.isConnected ? (
                 <rect x="9" y="9" width="6" height="6" />
               ) : (
                 <>

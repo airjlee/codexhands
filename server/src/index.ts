@@ -30,6 +30,12 @@ interface CodexSessionStore {
   promptVersion?: number;
 }
 
+interface RunTaskBody {
+  goal?: string;
+  mode?: string;
+  spoken_context?: string;
+}
+
 function emitStatus(socket: Socket, state: AgentState, generating = state !== "idle") {
   socket.emit("status", { state, generating });
 }
@@ -114,6 +120,49 @@ function createCodexProcess(userText: string, sessionId: string | null): ChildPr
     cwd: workdir,
     env: process.env,
     stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function runCodexTask(goal: string): Promise<{ ok: boolean; summary: string; raw_tail: string; duration_ms: number }> {
+  const startedAt = Date.now();
+  const sessionId = loadCodexSessionId();
+  const codex = createCodexProcess(goal, sessionId);
+  let stdout = "";
+  let stderr = "";
+
+  return new Promise((resolve) => {
+    codex.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+
+    codex.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString();
+      stderr += text;
+      const matchedSessionId = text.match(SESSION_ID_PATTERN)?.[1];
+      if (matchedSessionId) {
+        saveCodexSessionId(matchedSessionId);
+      }
+    });
+
+    codex.on("error", (err) => {
+      resolve({
+        ok: false,
+        summary: `Failed to start Codex: ${err.message}`,
+        raw_tail: err.stack || err.message,
+        duration_ms: Date.now() - startedAt,
+      });
+    });
+
+    codex.on("close", (code) => {
+      const output = stdout.trim();
+      const errorTail = stderr.trim().slice(-2000);
+      resolve({
+        ok: code === 0,
+        summary: output || (code === 0 ? "Done." : `Codex exited with code ${code}`),
+        raw_tail: errorTail,
+        duration_ms: Date.now() - startedAt,
+      });
+    });
   });
 }
 
@@ -271,6 +320,7 @@ function attachSocketHandlers(socket: Socket) {
 
 const app = express();
 app.use(cors());
+app.use(express.text({ type: ["application/sdp", "text/plain"], limit: "2mb" }));
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
@@ -283,6 +333,90 @@ app.get("/health", (_req, res) => {
     tts: process.env.CARTESIA_API_KEY && process.env.CARTESIA_VOICE_ID ? "cartesia" : "none",
     stt: process.env.DEEPGRAM_API_KEY ? "deepgram" : "none",
   });
+});
+
+app.post("/session", async (req, res) => {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    res.status(500).send("OPENAI_API_KEY is not configured");
+    return;
+  }
+
+  const sessionConfig = JSON.stringify({
+    type: "realtime",
+    model: process.env.REALTIME_MODEL || "gpt-realtime",
+    instructions: [
+      "You are Codex Hands, a concise voice assistant controlling a local Codex CLI worker.",
+      "Speak naturally and briefly.",
+      "When the user asks you to do something on the computer, call run_task instead of only describing what to do.",
+      "After run_task returns, summarize the result in one short spoken sentence.",
+    ].join(" "),
+    audio: {
+      input: {
+        transcription: {
+          model: process.env.REALTIME_TRANSCRIPTION_MODEL || "gpt-4o-transcribe",
+        },
+      },
+      output: {
+        voice: process.env.REALTIME_VOICE || "marin",
+      },
+    },
+  });
+
+  const formData = new FormData();
+  formData.set("sdp", req.body);
+  formData.set("session", sessionConfig);
+
+  try {
+    const response = await fetch("https://api.openai.com/v1/realtime/calls", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: formData,
+    });
+
+    const body = await response.text();
+    if (!response.ok) {
+      res.status(response.status).send(body);
+      return;
+    }
+
+    res.type("application/sdp").send(body);
+  } catch (err) {
+    res.status(500).send(err instanceof Error ? err.message : "Failed to create Realtime session");
+  }
+});
+
+app.post("/api/run-task", async (req, res) => {
+  const body = req.body as RunTaskBody;
+  const goal = body.goal?.trim();
+
+  if (!goal) {
+    res.status(400).json({
+      ok: false,
+      summary: "Missing goal for Codex.",
+      raw_tail: "",
+      duration_ms: 0,
+    });
+    return;
+  }
+
+  const context = body.spoken_context?.trim();
+  const mode = body.mode?.trim();
+  const prompt = [
+    mode ? `Mode: ${mode}` : "",
+    context ? `Spoken context: ${context}` : "",
+    `Goal: ${goal}`,
+  ].filter(Boolean).join("\n");
+
+  const result = await runCodexTask(prompt);
+  res.json(result);
+});
+
+app.post("/api/reset-context", (_req, res) => {
+  clearCodexSession();
+  res.json({ ok: true, summary: "Codex context reset." });
 });
 
 const httpServer = createServer(app);
