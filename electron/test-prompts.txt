@@ -1,0 +1,6 @@
+# Press Command+Shift+P on macOS, or Ctrl+Shift+P on Windows/Linux, to send the
+# next non-empty, non-comment line below through the same Realtime path as typed
+# input. The app cycles back to the first prompt after the last one.
+
+Say hello and confirm Realtime voice is working.
+Ask Codex to tell me the current project directory.

@@ -22,8 +22,11 @@ let serverProcess: ChildProcess | null = null;
 let serverManaged = false; // true if we spawned the server ourselves
 
 const HOTKEY = 'CommandOrControl+Shift+V'; // Global hotkey to toggle overlay
+const TEST_PROMPT_HOTKEY = 'CommandOrControl+Shift+P';
 const SERVER_URL = 'http://localhost:3001';
 const SERVER_HEALTH_URL = `${SERVER_URL}/health`;
+const TEST_PROMPTS_PATH = path.resolve(__dirname, '../test-prompts.txt');
+let nextTestPromptIndex = 0;
 
 // ── Server Management ──────────────────────────────────────────────
 
@@ -31,6 +34,38 @@ function sendServerStatus(status: 'starting' | 'ready' | 'crashed') {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('server-status', status);
   }
+}
+
+function readTestPrompts(): string[] {
+  if (!existsSync(TEST_PROMPTS_PATH)) return [];
+
+  const file = readFileSync(TEST_PROMPTS_PATH, 'utf8');
+  return file
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+}
+
+function sendNextTestPrompt() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+
+  const prompts = readTestPrompts();
+  if (prompts.length === 0) {
+    mainWindow.webContents.send(
+      'test-prompt-error',
+      `No test prompts found in ${TEST_PROMPTS_PATH}`,
+    );
+    return;
+  }
+
+  const prompt = prompts[nextTestPromptIndex % prompts.length];
+  nextTestPromptIndex += 1;
+
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  mainWindow.focus();
+  mainWindow.webContents.send('test-prompt', prompt);
 }
 
 async function checkServerHealth(): Promise<boolean> {
@@ -351,6 +386,16 @@ app.whenReady().then(async () => {
   }
 
   console.log(`Global hotkey registered: ${HOTKEY}`);
+
+  const testPromptRegistered = globalShortcut.register(TEST_PROMPT_HOTKEY, () => {
+    sendNextTestPrompt();
+  });
+
+  if (!testPromptRegistered) {
+    console.error('Test prompt hotkey registration failed');
+  }
+
+  console.log(`Test prompt hotkey registered: ${TEST_PROMPT_HOTKEY}`);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

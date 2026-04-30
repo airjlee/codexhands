@@ -1,13 +1,14 @@
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
-import { createServer } from "http";
+import { createServer, type IncomingMessage } from "http";
 import { spawn, type ChildProcess } from "child_process";
 import path from "path";
 import { fileURLToPath } from "url";
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { Server, type Socket } from "socket.io";
+import { WebSocketServer, type WebSocket } from "ws";
 import { CartesiaTTS } from "./tts/cartesia.js";
 import { DeepgramSTT } from "./stt/deepgram.js";
 
@@ -34,6 +35,46 @@ interface RunTaskBody {
   goal?: string;
   mode?: string;
   spoken_context?: string;
+}
+
+interface TwilioCallSession {
+  callSid: string;
+  streamSid?: string;
+  status: "ringing" | "streaming" | "ended";
+  startedAt: string;
+  updatedAt: string;
+  mediaPackets: number;
+  lastEvent?: string;
+  from?: string;
+  to?: string;
+}
+
+interface TwilioMediaMessage {
+  event?: "connected" | "start" | "media" | "dtmf" | "mark" | "stop";
+  streamSid?: string;
+  start?: {
+    streamSid?: string;
+    callSid?: string;
+    tracks?: string[];
+    mediaFormat?: {
+      encoding?: string;
+      sampleRate?: number;
+      channels?: number;
+    };
+    customParameters?: Record<string, string>;
+  };
+  media?: {
+    payload?: string;
+    track?: string;
+    chunk?: string;
+    timestamp?: string;
+  };
+  dtmf?: {
+    digit?: string;
+  };
+  stop?: {
+    callSid?: string;
+  };
 }
 
 function emitStatus(socket: Socket, state: AgentState, generating = state !== "idle") {
@@ -86,6 +127,68 @@ function clearCodexSession() {
   if (existsSync(sessionPath)) {
     unlinkSync(sessionPath);
   }
+}
+
+const twilioSessions = new Map<string, TwilioCallSession>();
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function xmlEscape(value: string) {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function publicBaseUrl(req: express.Request) {
+  return process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get("host")}`;
+}
+
+function websocketBaseUrl(req: express.Request) {
+  if (process.env.PUBLIC_WS_URL) return process.env.PUBLIC_WS_URL;
+  const base = publicBaseUrl(req);
+  return base.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
+}
+
+function upsertTwilioSession(callSid: string, patch: Partial<TwilioCallSession>) {
+  const existing = twilioSessions.get(callSid);
+  const next: TwilioCallSession = {
+    callSid,
+    status: "ringing",
+    startedAt: existing?.startedAt || nowIso(),
+    updatedAt: nowIso(),
+    mediaPackets: existing?.mediaPackets || 0,
+    ...existing,
+    ...patch,
+  };
+  twilioSessions.set(callSid, next);
+  return next;
+}
+
+function recentTwilioSessions() {
+  return Array.from(twilioSessions.values())
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 20);
+}
+
+function twilioVoiceResponse(streamUrl: string) {
+  const safeStreamUrl = xmlEscape(streamUrl);
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    "  <Say voice=\"alice\">Codex Hands phone bridge connected.</Say>",
+    "  <Connect>",
+    `    <Stream url="${safeStreamUrl}">`,
+    "      <Parameter name=\"app\" value=\"codex-hands\" />",
+    "      <Parameter name=\"bridge\" value=\"twilio-media-stream\" />",
+    "    </Stream>",
+    "  </Connect>",
+    "</Response>",
+  ].join("\n");
 }
 
 function createCodexProcess(userText: string, sessionId: string | null): ChildProcess {
@@ -321,6 +424,7 @@ function attachSocketHandlers(socket: Socket) {
 const app = express();
 app.use(cors());
 app.use(express.text({ type: ["application/sdp", "text/plain"], limit: "2mb" }));
+app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
@@ -332,7 +436,74 @@ app.get("/health", (_req, res) => {
     codexSessionFile: getSessionPath(),
     tts: process.env.CARTESIA_API_KEY && process.env.CARTESIA_VOICE_ID ? "cartesia" : "none",
     stt: process.env.DEEPGRAM_API_KEY ? "deepgram" : "none",
+    phone: {
+      provider: "twilio-media-stream",
+      status: "framework-ready",
+      activeCalls: recentTwilioSessions().filter((session) => session.status !== "ended").length,
+    },
   });
+});
+
+app.get("/api/phone/status", (_req, res) => {
+  res.json({
+    ok: true,
+    provider: "twilio",
+    mode: "media-stream-framework",
+    webhook: "/twilio/voice",
+    websocket: "/twilio/media",
+    bridge: {
+      inboundAudio: "twilio audio/x-mulaw 8kHz",
+      assistantAudio: "pending realtime-to-mulaw bridge",
+      codexTool: "/api/run-task",
+    },
+    sessions: recentTwilioSessions(),
+  });
+});
+
+app.post("/twilio/voice", (req, res) => {
+  const body = req.body as Record<string, string> | undefined;
+  const callSid = body?.CallSid || `local-${Date.now()}`;
+  const from = body?.From;
+  const to = body?.To;
+  const streamUrl = `${websocketBaseUrl(req)}/twilio/media?callSid=${encodeURIComponent(callSid)}`;
+
+  upsertTwilioSession(callSid, {
+    status: "ringing",
+    from,
+    to,
+    lastEvent: "voice-webhook",
+  });
+
+  console.log(`[Twilio] Voice webhook call=${callSid} stream=${streamUrl}`);
+  res.type("text/xml").send(twilioVoiceResponse(streamUrl));
+});
+
+app.get("/twilio/voice", (req, res) => {
+  const callSid = String(req.query.CallSid || `local-${Date.now()}`);
+  const streamUrl = `${websocketBaseUrl(req)}/twilio/media?callSid=${encodeURIComponent(callSid)}`;
+
+  upsertTwilioSession(callSid, {
+    status: "ringing",
+    lastEvent: "voice-webhook-preview",
+  });
+
+  res.type("text/xml").send(twilioVoiceResponse(streamUrl));
+});
+
+app.post("/twilio/status", (req, res) => {
+  const body = req.body as Record<string, string> | undefined;
+  const callSid = body?.CallSid;
+  const callStatus = body?.CallStatus;
+
+  if (callSid) {
+    upsertTwilioSession(callSid, {
+      status: callStatus === "completed" ? "ended" : "ringing",
+      lastEvent: `call-status:${callStatus || "unknown"}`,
+    });
+  }
+
+  console.log(`[Twilio] Status call=${callSid || "unknown"} status=${callStatus || "unknown"}`);
+  res.json({ ok: true });
 });
 
 app.post("/session", async (req, res) => {
@@ -345,6 +516,7 @@ app.post("/session", async (req, res) => {
   const sessionConfig = JSON.stringify({
     type: "realtime",
     model: process.env.REALTIME_MODEL || "gpt-realtime",
+    output_modalities: ["audio"],
     instructions: [
       "You are Codex Hands, a concise voice assistant controlling a local Codex CLI worker.",
       "Speak naturally and briefly.",
@@ -426,8 +598,120 @@ const io = new Server(httpServer, {
     methods: ["GET", "POST"],
   },
 });
+const twilioMediaServer = new WebSocketServer({
+  server: httpServer,
+  path: "/twilio/media",
+});
+
+function attachTwilioMediaStream(ws: WebSocket, req: IncomingMessage) {
+  const url = new URL(req.url || "/twilio/media", `http://${req.headers.host || "localhost"}`);
+  const requestedCallSid = url.searchParams.get("callSid") || `ws-${Date.now()}`;
+  let callSid = requestedCallSid;
+  let streamSid: string | undefined;
+
+  upsertTwilioSession(callSid, {
+    status: "streaming",
+    lastEvent: "websocket-open",
+  });
+  console.log(`[Twilio] Media WebSocket open call=${callSid}`);
+
+  ws.on("message", (raw) => {
+    let message: TwilioMediaMessage;
+    try {
+      message = JSON.parse(raw.toString()) as TwilioMediaMessage;
+    } catch {
+      console.warn("[Twilio] Ignoring non-JSON media message");
+      return;
+    }
+
+    if (message.event === "connected") {
+      upsertTwilioSession(callSid, { status: "streaming", lastEvent: "connected" });
+      console.log(`[Twilio] connected call=${callSid}`);
+      return;
+    }
+
+    if (message.event === "start") {
+      callSid = message.start?.callSid || callSid;
+      streamSid = message.start?.streamSid || message.streamSid;
+      upsertTwilioSession(callSid, {
+        streamSid,
+        status: "streaming",
+        lastEvent: "start",
+      });
+      console.log(
+        `[Twilio] start call=${callSid} stream=${streamSid || "unknown"} format=${
+          message.start?.mediaFormat?.encoding || "unknown"
+        }/${message.start?.mediaFormat?.sampleRate || "unknown"}`,
+      );
+      return;
+    }
+
+    if (message.event === "media") {
+      const session = twilioSessions.get(callSid);
+      const packets = (session?.mediaPackets || 0) + 1;
+      upsertTwilioSession(callSid, {
+        streamSid,
+        status: "streaming",
+        mediaPackets: packets,
+        lastEvent: "media",
+      });
+
+      if (packets === 1 || packets % 100 === 0) {
+        console.log(`[Twilio] media call=${callSid} packets=${packets} track=${message.media?.track || "inbound"}`);
+      }
+      return;
+    }
+
+    if (message.event === "dtmf") {
+      upsertTwilioSession(callSid, {
+        streamSid,
+        status: "streaming",
+        lastEvent: `dtmf:${message.dtmf?.digit || "unknown"}`,
+      });
+      console.log(`[Twilio] dtmf call=${callSid} digit=${message.dtmf?.digit || "unknown"}`);
+      return;
+    }
+
+    if (message.event === "mark") {
+      upsertTwilioSession(callSid, {
+        streamSid,
+        status: "streaming",
+        lastEvent: "mark",
+      });
+      return;
+    }
+
+    if (message.event === "stop") {
+      upsertTwilioSession(message.stop?.callSid || callSid, {
+        streamSid,
+        status: "ended",
+        lastEvent: "stop",
+      });
+      console.log(`[Twilio] stop call=${message.stop?.callSid || callSid}`);
+    }
+  });
+
+  ws.on("close", () => {
+    upsertTwilioSession(callSid, {
+      streamSid,
+      status: "ended",
+      lastEvent: "websocket-close",
+    });
+    console.log(`[Twilio] Media WebSocket close call=${callSid}`);
+  });
+
+  ws.on("error", (err) => {
+    upsertTwilioSession(callSid, {
+      streamSid,
+      status: "ended",
+      lastEvent: "websocket-error",
+    });
+    console.warn(`[Twilio] Media WebSocket error call=${callSid}: ${err.message}`);
+  });
+}
 
 io.on("connection", attachSocketHandlers);
+twilioMediaServer.on("connection", attachTwilioMediaStream);
 
 httpServer.listen(PORT, () => {
   console.log(`[Server] Codex bridge listening on port ${PORT}`);

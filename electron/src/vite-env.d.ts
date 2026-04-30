@@ -12,5 +12,7 @@ interface Window {
   electron?: {
     toggleOverlay: () => void;
     setClickThrough: (enabled: boolean) => void;
+    onTestPrompt: (callback: (prompt: string) => void) => () => void;
+    onTestPromptError: (callback: (message: string) => void) => () => void;
   };
 }

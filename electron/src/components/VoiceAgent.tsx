@@ -9,6 +9,7 @@ export function VoiceAgent() {
   const [error, setError] = useState<string | null>(null);
   const [hasInteracted, setHasInteracted] = useState(false);
   const [typedMessage, setTypedMessage] = useState("");
+  const [isPhoneMode, setIsPhoneMode] = useState(false);
 
   const streamingTextRef = useRef("");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -76,7 +77,7 @@ export function VoiceAgent() {
     } else {
       void realtime.connect({ useMicrophone: false, textPrompt: trimmed });
     }
-  }, [realtime]);
+  }, [realtime.isConnected, realtime.sendTextPrompt, realtime.connect]);
 
   const handleTypedSubmit = useCallback((event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -105,13 +106,66 @@ export function VoiceAgent() {
     }
   }, [entries, streamingText]);
 
+  useEffect(() => {
+    const unsubscribePrompt = window.electron?.onTestPrompt((prompt) => {
+      sendTypedMessage(prompt);
+    });
+    const unsubscribeError = window.electron?.onTestPromptError((message) => {
+      setEntries((prev) => [...prev, {
+        id: crypto.randomUUID(),
+        role: "console",
+        text: message,
+        timestamp: Date.now(),
+      }]);
+    });
+
+    return () => {
+      unsubscribePrompt?.();
+      unsubscribeError?.();
+    };
+  }, [sendTypedMessage]);
+
   const handleMicClick = useCallback(() => {
     if (realtime.isConnected) {
+      setIsPhoneMode(false);
       realtime.disconnect();
     } else {
+      setIsPhoneMode(false);
       void realtime.connect({ useMicrophone: true });
     }
-  }, [realtime]);
+  }, [realtime.isConnected, realtime.disconnect, realtime.connect]);
+
+  const handlePhoneClick = useCallback(() => {
+    if (realtime.state === "connecting") return;
+
+    if (isPhoneMode) {
+      setIsPhoneMode(false);
+      realtime.disconnect();
+      setEntries((prev) => [...prev, {
+        id: crypto.randomUUID(),
+        role: "console",
+        text: "[Phone] Twilio bridge session ended.",
+        timestamp: Date.now(),
+      }]);
+      return;
+    }
+
+    setIsPhoneMode(true);
+    setHasInteracted(true);
+    setEntries((prev) => [...prev, {
+      id: crypto.randomUUID(),
+      role: "console",
+      text: "[Phone] Twilio bridge armed. Mic capture is disabled for this mode.",
+      timestamp: Date.now(),
+    }]);
+    if (realtime.isConnected) {
+      realtime.disconnect();
+    }
+    void realtime.connect({
+      useMicrophone: false,
+      textPrompt: "Say hello, this is Codex.",
+    });
+  }, [isPhoneMode, realtime.state, realtime.isConnected, realtime.disconnect, realtime.connect]);
 
   return (
     <div style={{ 
@@ -320,7 +374,7 @@ export function VoiceAgent() {
             value={typedMessage}
             onChange={(event) => setTypedMessage(event.target.value)}
             disabled={realtime.state === "connecting"}
-            placeholder={realtime.isConnected ? "Type through Realtime..." : "Type to start Realtime..."}
+            placeholder={isPhoneMode ? "Type in phone mode..." : (realtime.isConnected ? "Type through Realtime..." : "Type to start Realtime...")}
             style={{
               width: '100%',
               height: '42px',
@@ -341,7 +395,7 @@ export function VoiceAgent() {
         </form>
 
         {/* Mute button - only visible when listening */}
-        {realtime.isConnected && (
+        {realtime.isConnected && !isPhoneMode && (
           <div
             onClick={realtime.toggleMute}
             style={{
@@ -380,6 +434,33 @@ export function VoiceAgent() {
           </div>
         )}
 
+        {/* Test prompt phone button */}
+        <div
+          onClick={handlePhoneClick}
+          style={{
+            cursor: realtime.state === 'connecting' ? 'not-allowed' : 'pointer',
+            opacity: realtime.state === 'connecting' ? 0.5 : 1,
+          }}
+        >
+          <div style={{
+            width: '50px',
+            height: '50px',
+            borderRadius: '50%',
+            background: isPhoneMode ? 'rgba(16, 185, 129, 0.34)' : 'rgba(14, 165, 233, 0.28)',
+            backdropFilter: 'blur(12px)',
+            border: isPhoneMode ? '2px solid rgba(110, 231, 183, 0.62)' : '2px solid rgba(125, 211, 252, 0.48)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            transition: 'all 0.3s ease',
+            boxShadow: isPhoneMode ? '0 0 22px rgba(16, 185, 129, 0.52)' : '0 4px 14px rgba(14, 165, 233, 0.22)'
+          }}>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.91.33 1.8.62 2.65a2 2 0 0 1-.45 2.11L8.09 9.67a16 16 0 0 0 6.24 6.24l1.19-1.19a2 2 0 0 1 2.11-.45c.85.29 1.74.5 2.65.62A2 2 0 0 1 22 16.92z" />
+            </svg>
+          </div>
+        </div>
+
         {/* Mic button */}
         <div
           onClick={handleMicClick}
@@ -392,17 +473,17 @@ export function VoiceAgent() {
             width: '50px',
             height: '50px',
             borderRadius: '50%',
-            background: realtime.isConnected ? 'rgba(239, 68, 68, 0.4)' : 'rgba(255, 255, 255, 0.2)',
+            background: realtime.isConnected && !isPhoneMode ? 'rgba(239, 68, 68, 0.4)' : 'rgba(255, 255, 255, 0.2)',
             backdropFilter: 'blur(12px)',
             border: '2px solid rgba(255, 255, 255, 0.4)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             transition: 'all 0.3s ease',
-            boxShadow: realtime.isConnected ? '0 0 24px rgba(239, 68, 68, 0.6)' : '0 4px 12px rgba(0,0,0,0.3)'
+            boxShadow: realtime.isConnected && !isPhoneMode ? '0 0 24px rgba(239, 68, 68, 0.6)' : '0 4px 12px rgba(0,0,0,0.3)'
           }}>
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              {realtime.isConnected ? (
+              {realtime.isConnected && !isPhoneMode ? (
                 <rect x="9" y="9" width="6" height="6" />
               ) : (
                 <>
